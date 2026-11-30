@@ -1,6 +1,7 @@
 // @description Keeps Favorites on this device instead of Discord's servers, synced with the Equicord and Kettu plugins
-// @version 0.4.4
+// @version 0.4.5
 // @author Johnnycyan
+// @permissions gateway discord http hooks
 // @gateway userSettingsProtoUpdate USER_SETTINGS_PROTO_UPDATE ready READY messageCreate typingStart messageAck channelUnreadUpdate
 // @discord * /users/@me/settings-proto/1
 // @fetch discord-fav-sync.johnnycyan.com
@@ -21,6 +22,9 @@
  * hooks, request rewriting, SQL, settings) but stubs out the view tree: ui.onNode, mount and onEvent
  * do nothing there and ui.node returns null, so server icons and the menu's "Add to Favorites"
  * catch are Android only.
+ *
+ * Sunbird reads the @permissions line; the @gateway, @discord, @fetch, @stores and @ui-tree lines
+ * are the per-item permissions of Sunbird builds from before it.
  */
 
 import { findRestoreIndex, orderedChildren, PlacementHistory, updatePlacementHistory } from "../../../equicord-plugins/CustomFavorites/placement";
@@ -810,7 +814,7 @@ const settings = phoenix.settings.define({
     syncUrl: {
         type: "text",
         title: "Sync server URL",
-        description: "Self-hosted, see the sync-server folder. Its host must be on the plugin's // @fetch line. Leave empty to not sync.",
+        description: "Self-hosted, see the sync-server folder. Leave empty to not sync.",
         default: "",
         onChange: startSync,
     },
