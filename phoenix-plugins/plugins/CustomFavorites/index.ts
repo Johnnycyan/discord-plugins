@@ -1,5 +1,5 @@
 // @description Keeps Favorites on this device instead of Discord's servers, synced with the Equicord and Kettu plugins
-// @version 0.4.8
+// @version 0.4.9
 // @author Johnnycyan
 // @permissions gateway discord http hooks
 // @gateway userSettingsProtoUpdate USER_SETTINGS_PROTO_UPDATE ready READY messageCreate typingStart messageAck channelUnreadUpdate
@@ -549,8 +549,8 @@ function renderChannelIcon({ channelId }: { channelId: string; }): Phoenix.Rende
         return null;
     }
     const uri = channelIconUrls.get(channelId);
-    // The SVG shows where the image can't be drawn
-    return uri ? { icons: [{ svg: ICON_FALLBACK_SVG, uri }] } : null;
+    // The SVG shows where the image can't be drawn; a radius of the full size draws it round
+    return uri ? { icons: [{ svg: ICON_FALLBACK_SVG, uri, radius: ICON_SIZE } as Phoenix.RenderedIcon] } : null;
 }
 
 const ICON_FALLBACK_SVG = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>';
