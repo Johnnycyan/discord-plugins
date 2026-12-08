@@ -1,5 +1,5 @@
 // @description Keeps Favorites on this device instead of Discord's servers, synced with the Equicord and Kettu plugins
-// @version 0.4.5
+// @version 0.4.8
 // @author Johnnycyan
 // @permissions gateway discord http hooks
 // @gateway userSettingsProtoUpdate USER_SETTINGS_PROTO_UPDATE ready READY messageCreate typingStart messageAck channelUnreadUpdate
@@ -147,6 +147,8 @@ function debug(event: string, details?: Record<string, unknown>) {
 // ---------- State ----------
 
 let cache: FavoritesState | null = null;
+/** `/favorite-<category>` commands by name, kept in step with the categories by saveState */
+const categoryCommands = new Map<string, { categoryId: string; remove: () => void; }>();
 
 function getState(): FavoritesState {
     cache ??= normalize(storage.get("data")) ?? emptyState();
@@ -161,6 +163,8 @@ function getPlacementHistory(): PlacementHistory {
 function saveState(next: FavoritesState) {
     cache = clone(next);
     storage.set("data", cache);
+    refreshCategoryCommands();
+    refreshChannelIcons();
 }
 
 /** Favorites Discord has, as it last sent them; kept so they reach Discord unchanged */
@@ -187,8 +191,16 @@ async function getSettingsBase(): Promise<Uint8Array | null> {
     return row ? fromHex(row.v) : null;
 }
 
-/** Settings proto with the local favorites in it */
+/**
+ * The local favorites as they were last handed to Phoenix, the list its next PATCH is an edit of.
+ * Desktop can't refresh Phoenix after a change made elsewhere (`/favorite`, sync), so Phoenix can show
+ * an older list than the local one.
+ */
+let shownState: FavoritesState | null = null;
+
+/** Settings proto with the local favorites in it, for handing to Phoenix */
 function withLocalFavorites(settings: Uint8Array) {
+    shownState = clone(getState());
     return setFavoritesBytes(settings, encodeFavorites(getState(), getOfficialBytes() ?? undefined));
 }
 
@@ -203,6 +215,7 @@ async function pushToPhoenix(favorites?: Uint8Array) {
         log.warn("No settings proto seen yet, favorites refresh when Discord sends one");
         return;
     }
+    if (favorites) shownState = null;
     const proto = favorites ? setFavoritesBytes(base, favorites) : withLocalFavorites(base);
     debug("push to Phoenix", { list: favorites ? "given" : "custom", entries: favorites ? undefined : Object.keys(getState().favoriteChannels).length, base: lastSettings ? "last received" : "cache" });
     phoenix.enqueue(settingsUpdate, { settings: { type: 1, proto: toBase64(proto) }, partial: false });
@@ -280,6 +293,9 @@ function applyPhoenixChange(edited: FavoritesState) {
     if (official && fromOfficial < fromLocal) {
         if (fromOfficial === 0) return;
         edited = rebase(edited, official, before);
+    } else if (shownState && fromLocal > 0) {
+        // Keep local changes Phoenix never showed, like a channel `/favorite` added on desktop
+        edited = rebase(edited, shownState, before);
     }
     const history = getPlacementHistory();
     // Phoenix doesn't know about fields only the other clients set, like guildVisible
@@ -371,21 +387,76 @@ phoenix.ui.onEvent("rowLongPress", ev => {
 phoenix.ui.onEvent("dismiss", () => stopIntercepting());
 
 // Desktop Sunbird has no view tree or press events, so the menu path above never runs there.
-// `/favorite` adds the channel it's sent in, past the limit too.
+// `/favorite [channel ID, link or <#mention>] [category name]` adds the channel it's sent in, or the
+// one given, past the limit too. Commands take no options Discord could autocomplete, so each
+// category also gets its own `/favorite-<category>` command, which Discord's `/` list completes.
+
+/** The channel at the start of a command's args, and the text after it */
+function splitChannelArg(args: string): { channelId?: string; rest: string; } {
+    const [first = "", ...rest] = args.trim().split(/\s+/);
+    // The last snowflake, so a link's channel id wins over its guild id
+    const channelId = /^(?:https?:\/\/\S+|<#\d+>|\d+)$/.test(first) ? first.match(/\d{17,20}/g)?.at(-1) : undefined;
+    return { channelId, rest: (channelId ? rest : [first, ...rest]).join(" ").trim() };
+}
+
+function runFavorite(channelId: string | null | undefined, parentId: string) {
+    if (!channelId) {
+        phoenix.ui.toast("Open a channel first");
+        return;
+    }
+    addFavorite(channelId, parentId).catch(e => {
+        log.error("Failed to add favorite", e);
+        phoenix.ui.toast("Couldn't add to Favorites");
+    });
+}
+
 phoenix.commands.register({
     name: "favorite",
-    description: "Adds this channel to your custom Favorites",
-    execute(_args, ctx) {
-        if (!ctx.channelId) {
-            phoenix.ui.toast("Open a channel first");
-            return;
+    description: "Adds this channel, or a channel ID, link or #mention, to Favorites, in the category named after it",
+    execute(args, ctx) {
+        const { channelId, rest: categoryName } = splitChannelArg(args);
+        let parentId = NO_PARENT;
+        if (categoryName) {
+            const category = Object.entries(getState().favoriteChannels)
+                .find(([, e]) => e.type === ENTRY_TYPE_CATEGORY && e.nickname.toLowerCase() === categoryName.toLowerCase());
+            if (!category) {
+                phoenix.ui.toast(`No Favorites category named "${categoryName}"`);
+                return;
+            }
+            parentId = category[0];
         }
-        addFavorite(ctx.channelId).catch(e => {
-            log.error("Failed to add favorite", e);
-            phoenix.ui.toast("Couldn't add to Favorites");
-        });
+        runFavorite(channelId ?? ctx.channelId, parentId);
     },
 });
+
+function categoryCommandName(nickname: string) {
+    const slug = nickname.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    return slug ? "favorite-" + slug : null;
+}
+
+/** Registers a `/favorite-<category>` command per category and drops those of removed or renamed ones */
+function refreshCategoryCommands() {
+    const wanted = new Map<string, { id: string; nickname: string; }>();
+    Object.entries(getState().favoriteChannels).forEach(([id, e]) => {
+        const name = e.type === ENTRY_TYPE_CATEGORY ? categoryCommandName(e.nickname) : null;
+        if (name && !wanted.has(name)) wanted.set(name, { id, nickname: e.nickname });
+    });
+    categoryCommands.forEach((cmd, name) => {
+        if (wanted.get(name)?.id === cmd.categoryId) return;
+        cmd.remove();
+        categoryCommands.delete(name);
+    });
+    wanted.forEach(({ id, nickname }, name) => {
+        if (categoryCommands.has(name)) return;
+        const remove = phoenix.commands.register({
+            name,
+            description: `Adds this channel, or a channel ID, link or #mention, to the ${nickname} Favorites category`,
+            execute: (args, ctx) => runFavorite(splitChannelArg(args).channelId ?? ctx.channelId, id),
+        });
+        categoryCommands.set(name, { categoryId: id, remove });
+    });
+}
+refreshCategoryCommands();
 
 // ---------- Phoenix's cache ----------
 
@@ -441,7 +512,7 @@ async function getGuildIcon(guildId: string): Promise<string | null> {
     return icon;
 }
 
-async function addFavorite(channelId: string) {
+async function addFavorite(channelId: string, parentId = NO_PARENT) {
     if (getState().favoriteChannels[channelId]) {
         phoenix.ui.toast("Already in Favorites");
         return;
@@ -453,11 +524,70 @@ async function addFavorite(channelId: string) {
         nickname: "",
         type: 1,
         position,
-        parentId: NO_PARENT,
+        parentId,
         ...(channelType == null ? {} : { channelType: { value: channelType } }),
     };
     setState(next);
     phoenix.ui.toast("Added to Favorites");
+}
+
+// ---------- Server icons on desktop ----------
+
+// Desktop has no view tree to mount icons in, but it draws channel decorations. A decoration only learns
+// the channel, not which list the row is in, so the icon also shows next to the channel in its own
+// server. `side: "leading"` puts it before the type icon, like on Android; runtimes from before it throw
+// on that side, so those get it between the type icon and the name instead. The guild's icon comes from
+// SQL, which render can't wait for, so render looks it up once and redraws the channel when it has it.
+
+/** Guild icon URL per channel, null when there is none, absent while it's being looked up */
+const channelIconUrls = new Map<string, string | null>();
+
+function renderChannelIcon({ channelId }: { channelId: string; }): Phoenix.Rendered {
+    if (!settings.showGuildIcons || !getState().favoriteChannels[channelId]) return null;
+    if (!channelIconUrls.has(channelId)) {
+        void lookUpChannelIcon(channelId);
+        return null;
+    }
+    const uri = channelIconUrls.get(channelId);
+    // The SVG shows where the image can't be drawn
+    return uri ? { icons: [{ svg: ICON_FALLBACK_SVG, uri }] } : null;
+}
+
+const ICON_FALLBACK_SVG = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>';
+const lookingUp = new Set<string>();
+
+async function lookUpChannelIcon(channelId: string) {
+    if (lookingUp.has(channelId)) return;
+    lookingUp.add(channelId);
+    try {
+        const guildId = (await getCachedChannel(channelId))?.guildId;
+        const icon = guildId ? await getGuildIcon(guildId) : null;
+        channelIconUrls.set(channelId, guildId && icon ? `https://cdn.discordapp.com/icons/${guildId}/${icon}.png?size=64` : null);
+        channelDecoration?.update?.(channelId);
+    } catch (e) {
+        log.error("Failed to look up a server icon", e);
+    } finally {
+        lookingUp.delete(channelId);
+    }
+}
+
+function addChannelDecoration(): Phoenix.Remover | undefined {
+    const add = phoenix.ui.addChannelDecoration?.bind(phoenix.ui);
+    if (!add) return undefined;
+    try {
+        // `"leading"` isn't in Sunbird's types yet
+        return add({ side: "leading" as "start", render: renderChannelIcon });
+    } catch {
+        return add({ render: renderChannelIcon });
+    }
+}
+
+/** Added from start, once the settings it reads exist */
+let channelDecoration: Phoenix.Remover | undefined;
+
+/** Redraws the desktop icons, after favorites or the setting changed */
+function refreshChannelIcons() {
+    channelDecoration?.update?.();
 }
 
 // ---------- Server icons in the Favorites list ----------
@@ -809,6 +939,7 @@ const settings = phoenix.settings.define({
         onChange(value) {
             if (value) mountIconsOnScreen();
             else removeIcons();
+            refreshChannelIcons();
         },
     },
     syncUrl: {
@@ -852,13 +983,14 @@ const settings = phoenix.settings.define({
 // ---------- Lifecycle ----------
 
 async function start() {
+    channelDecoration = addChannelDecoration();
     debug("start", { entries: Object.keys(getState().favoriteChannels).length, hookPoints: Object.keys(phoenix.gateway), settingsUpdate: !!settingsUpdate, ready: !!readySig });
     // First run: Phoenix's cache still holds Discord's own favorites
-    if (!storage.get("official")) {
-        const base = await getSettingsBase();
-        const favorites = base && getFavoritesBytes(base);
-        if (favorites) rememberOfficial(favorites);
-    }
+    const base = await getSettingsBase();
+    const cached = base && getFavoritesBytes(base);
+    if (cached && !storage.get("official")) rememberOfficial(cached);
+    // What Phoenix shows until it gets a settings proto from the plugin (on desktop, the next PATCH reply)
+    if (cached && !shownState) shownState = normalize(decodeFavorites(cached));
     await pushToPhoenix();
     checkRowsOnScreen();
     await maybeOfferImport();
@@ -867,6 +999,7 @@ async function start() {
 phoenix.onUnload(() => {
     stopIntercepting();
     removeIcons();
+    channelDecoration?.();
     sync.stop();
     pendingTimers.clear();
     // Hand Phoenix Discord's favorites back
